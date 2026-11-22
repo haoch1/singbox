@@ -2,7 +2,7 @@
 
 Linux sing-box 节点管理脚本，支持 Vless、Shadowsocks 2022、AnyTLS、Hysteria2、Snell 和端口跳跃，提供服务控制与核心更新
 
-管理脚本版本：`2.0.0`
+管理脚本版本：`2.0.1`
 
 ## 安装与运行
 
@@ -13,6 +13,8 @@ Linux sing-box 节点管理脚本，支持 Vless、Shadowsocks 2022、AnyTLS、H
 ```
 
 安装后使用 `s` 打开管理菜单。管理脚本与 sing-box 核心独立安装和更新，核心通过菜单 `[9] 安装/更新核心` 或 `s --update` 安装。系统已有核心时，脚本优先复用检测到的路径
+
+首次生成的 `config.json` 使用系统 DNS，域名解析策略为 `prefer_ipv4`。双栈域名优先使用 IPv4，仅有 AAAA 记录的域名可通过 IPv6 访问
 
 ## 支持协议
 

@@ -7,7 +7,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
 
 # === 运行时路径与版本 ===
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.0.1"
 SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/haoch1/singbox/main/singbox.sh}"
 SINGBOX_DIR="${SINGBOX_DIR:-/usr/local/etc/sing-box}"
 SINGBOX_BIN="${SINGBOX_BIN:-}"
@@ -524,7 +524,7 @@ core_version() {
 init_state() {
     mkdir -p "$SINGBOX_DIR" || return 1
     chmod 700 "$SINGBOX_DIR" 2> /dev/null || true
-    [[ -s "$CONFIG_FILE" ]] || printf '%s\n' '{"log":{"level":"info","timestamp":true},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}]}' > "$CONFIG_FILE"
+    [[ -s "$CONFIG_FILE" ]] || printf '%s\n' '{"log":{"level":"info","timestamp":true},"dns":{"strategy":"prefer_ipv4"},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}]}' > "$CONFIG_FILE"
     [[ -s "$META_FILE" ]] || printf '%s\n' '{"nodes":[]}' > "$META_FILE"
     jq -e 'type == "object" and (.inbounds|type == "array") and (.outbounds|type == "array")' "$CONFIG_FILE" > /dev/null 2>&1 || {
         fail "配置文件格式无效: $CONFIG_FILE"
@@ -546,12 +546,12 @@ node_count() {
 node_fields() {
     jq -j --argjson i "$1" '
         .nodes[$i]
-        | [(.protocol // "vless-reality"), .server, .port, .name,
+        | [.protocol, .server, .port, .name,
            .uuid, .sni, .public_key, .short_id, (if .protocol == "snell" then .psk else .password end),
-           (.insecure // false), (.cert_sha256 // ""), (.obfs_password // ""),
+           .insecure, .cert_sha256, .obfs_password,
            (if .hy2_hop != null then "\(.hy2_hop.first)-\(.hy2_hop.last)" else "" end),
-           (.hy2_hop.interval // 30)]
-        | .[] | tostring + "\u0000"' "$META_FILE"
+           .hy2_hop.interval]
+        | .[] | (if . == null then "" else tostring end) + "\u0000"' "$META_FILE"
 }
 
 port_conflict() {
@@ -563,13 +563,13 @@ port_conflict() {
         return 0
     fi
     jq -e --argjson p "$port" --arg e "$exclude" --arg mode "$mode" '
-        .nodes[]? | select((.port|tonumber?) == $p and ($e == "" or (.tag // "") != $e))
-        | (.protocol // "vless-reality") as $protocol
+        .nodes[]? | select(.port == $p and ($e == "" or .tag != $e))
+        | .protocol as $protocol
         | select($mode == "tcp_udp" or $protocol == "ss2022"
             or ($mode == "udp" and $protocol == "hysteria2")
             or ($mode == "tcp" and $protocol != "hysteria2"))' "$META_FILE" > /dev/null 2>&1 && return 0
     jq -e --argjson p "$port" --arg e "$exclude" --arg mode "$mode" '
-        .inbounds[]? | select((.listen_port|tonumber?) == $p and ($e == "" or (.tag // "") != $e))
+        .inbounds[]? | select(.listen_port == $p and ($e == "" or .tag != $e))
         | (if .type == "hysteria2" or .type == "tuic" or .type == "hysteria" then ["udp"]
            elif .type == "vless" or .type == "anytls" or .type == "snell" then ["tcp"]
            elif .network == "tcp" or .network == "udp" then [.network]
@@ -620,15 +620,17 @@ build_snell_link() {
 
 build_tls_link() {
     local protocol="$1" server="$2" port="$3" password="$4" sni="$5" name="$6"
-    local insecure="${7:-false}" fingerprint="${8:-}" obfs_password="${9:-}" host
-    local hop_range="${10:-}" hop_interval="${11:-30}"
+    local insecure="$7" fingerprint="$8" obfs_password="$9" host
+    local hop_range="${10}" hop_interval="${11}"
+    if [[ "$protocol" == hysteria2 && ( -z "$fingerprint" || -z "$obfs_password" ) ]]; then
+        fail "节点 [$name] 缺少 Hysteria2 证书指纹或混淆密码"
+        return 1
+    fi
     host=$(format_server_for_uri "$server")
     printf '%s://%s@%s:%s/?sni=%s&insecure=%s' "$protocol" "$(uri_escape "$password")" \
         "$host" "$port" "$(uri_escape "$sni")" "$([[ "$insecure" == true ]] && printf 1 || printf 0)"
     if [[ "$protocol" == hysteria2 ]]; then
-        [[ -z "$fingerprint" ]] || printf '&pinSHA256=%s' "$(uri_escape "$fingerprint")"
-        # 只为实际启用混淆的节点携带参数，已有无混淆节点的链接保持可用
-        [[ -z "$obfs_password" ]] || printf '&obfs=salamander&obfs-password=%s' "$(uri_escape "$obfs_password")"
+        printf '&pinSHA256=%s&obfs=salamander&obfs-password=%s' "$(uri_escape "$fingerprint")" "$(uri_escape "$obfs_password")"
         [[ -z "$hop_range" ]] || printf '&mport=%s&hop_interval=%ss' "$hop_range" "$hop_interval"
     fi
     printf '#%s' "$(uri_escape "$name")"
@@ -658,9 +660,9 @@ build_node_link() {
         snell) build_snell_link "$server" "$port" "$password" "$name" ;;
         hysteria2 | anytls)
             build_tls_link "$protocol" "$server" "$port" "$password" "$sni" "$name" \
-                "${fields[9]:-false}" "${fields[10]:-}" "${fields[11]:-}" "${fields[12]:-}" "${fields[13]:-30}"
+                "${fields[9]}" "${fields[10]}" "${fields[11]}" "${fields[12]}" "${fields[13]}"
             ;;
-        *) return 1 ;;
+        *) fail "节点 [$name] 的协议字段缺失或不受支持" ;;
     esac
 }
 
@@ -1607,10 +1609,15 @@ add_node() {
             ;;
     esac
 }
+node_summaries() {
+    jq -r '.nodes | to_entries[] | .value as $node
+        | [.key + 1, $node.name, (if $node.protocol == "vless-reality" then "Vless" else ($node.protocol // "未知") end), $node.port]
+        | @tsv' "$META_FILE"
+}
+
 print_nodes() {
-    jq -r '.nodes | to_entries[] | [.key+1,.value.name,(.value.protocol // "vless-reality"),(.value.port|tostring)] | @tsv' "$META_FILE" |
+    node_summaries |
         while IFS=$'\t' read -r index name protocol port; do
-            [[ "$protocol" != vless-reality ]] || protocol=Vless
             printf '  %s[%s]%s %s (%s) @ %s%s%s\n' "$GREEN" "$index" "$NC" "$name" "$protocol" "$BLUE" "$port" "$NC"
         done
 }
@@ -1647,7 +1654,7 @@ choose_node() {
 }
 
 view_nodes() {
-    local count
+    local count link
     count=$(node_count)
     printf '\n'
     info "=== 当前节点信息（共 ${count} 个） ==="
@@ -1657,11 +1664,11 @@ view_nodes() {
         return 0
     }
     while IFS=$'\t' read -r index name protocol port; do
-        [[ "$protocol" != vless-reality ]] || protocol=Vless
         printf '  %s[%s] %s (%s) @ %s%s\n' "$GREEN" "$index" "$name" "$protocol" "$port" "$NC"
-        printf '  %s节点链接:%s %s%s%s\n' "$YELLOW" "$NC" "$GREEN" "$(build_node_link "$((index - 1))")" "$NC"
+        link=$(build_node_link "$((index - 1))") || return 1
+        printf '  %s节点链接:%s %s%s%s\n' "$YELLOW" "$NC" "$GREEN" "$link" "$NC"
         printf '\n'
-    done < <(jq -r '.nodes | to_entries[] | [.key+1,.value.name,(.value.protocol // "vless-reality"),(.value.port|tostring)] | @tsv' "$META_FILE")
+    done < <(node_summaries)
 }
 
 apply_vless_node_update() {
@@ -1689,18 +1696,18 @@ apply_vless_node_update() {
         return 1
     }
     jq --arg tag "$tag" --arg name "$name" --arg server "$server" --arg sni "$sni" --arg uuid "$uuid" --arg public "$public" --arg sid "$sid" --argjson port "$port" \
-        '(.nodes[] | select(.tag==$tag)) |= (.protocol=(.protocol // "vless-reality") | .name=$name | .server=$server | .port=$port | .sni=$sni | .uuid=$uuid | .public_key=$public | .short_id=$sid)' "$META_FILE" > "$new_meta" || {
+        '(.nodes[] | select(.tag==$tag)) |= (.name=$name | .server=$server | .port=$port | .sni=$sni | .uuid=$uuid | .public_key=$public | .short_id=$sid)' "$META_FILE" > "$new_meta" || {
         rm -f "$new_config" "$new_meta"
         return 1
     }
     if ! jq -e --arg tag "$tag" --arg sni "$sni" --arg private "$private" --arg sid "$sid" --arg uuid "$uuid" --argjson port "$port" \
-        'any(.inbounds[]?; .tag==$tag and (.listen_port|tonumber?)==$port and .users[0].uuid==$uuid and .tls.server_name==$sni and .tls.reality.handshake.server==$sni and .tls.reality.private_key==$private and ((.tls.reality.short_id // []) | index($sid)) != null)' "$new_config" > /dev/null 2>&1; then
+        'any(.inbounds[]?; .tag==$tag and .type=="vless" and .listen_port==$port and .users[0].uuid==$uuid and .tls.server_name==$sni and .tls.reality.handshake.server==$sni and .tls.reality.private_key==$private and ((.tls.reality.short_id // []) | index($sid)) != null)' "$new_config" > /dev/null 2>&1; then
         rm -f "$new_config" "$new_meta"
         fail '节点配置修改结果校验失败'
         return 1
     fi
     if ! jq -e --arg tag "$tag" --arg name "$name" --arg server "$server" --arg sni "$sni" --arg uuid "$uuid" --arg public "$public" --arg sid "$sid" --argjson port "$port" \
-        'any(.nodes[]?; .tag==$tag and .name==$name and .server==$server and (.port|tonumber?)==$port and .sni==$sni and .uuid==$uuid and .public_key==$public and .short_id==$sid)' "$new_meta" > /dev/null 2>&1; then
+        'any(.nodes[]?; .tag==$tag and .protocol=="vless-reality" and .name==$name and .server==$server and .port==$port and .sni==$sni and .uuid==$uuid and .public_key==$public and .short_id==$sid)' "$new_meta" > /dev/null 2>&1; then
         rm -f "$new_config" "$new_meta"
         fail '节点元数据修改结果校验失败'
         return 1
@@ -1894,16 +1901,16 @@ apply_ss2022_node_update() {
         rm -f "$new_config" "$new_meta"
         return 1
     }
-    jq --arg tag "$tag" --arg name "$name" --arg server "$server" --arg password "$password" --argjson port "$port" '(.nodes[] | select(.tag==$tag)) |= (.protocol="ss2022" | .name=$name | .server=$server | .port=$port | .method="2022-blake3-aes-128-gcm" | .password=$password)' "$META_FILE" > "$new_meta" || {
+    jq --arg tag "$tag" --arg name "$name" --arg server "$server" --arg password "$password" --argjson port "$port" '(.nodes[] | select(.tag==$tag)) |= (.name=$name | .server=$server | .port=$port | .method="2022-blake3-aes-128-gcm" | .password=$password)' "$META_FILE" > "$new_meta" || {
         rm -f "$new_config" "$new_meta"
         return 1
     }
-    jq -e --arg tag "$tag" --arg password "$password" --argjson port "$port" 'any(.inbounds[]?; .tag==$tag and .type=="shadowsocks" and (.listen_port|tonumber?)==$port and .method=="2022-blake3-aes-128-gcm" and .password==$password)' "$new_config" > /dev/null 2>&1 || {
+    jq -e --arg tag "$tag" --arg password "$password" --argjson port "$port" 'any(.inbounds[]?; .tag==$tag and .type=="shadowsocks" and .listen_port==$port and .method=="2022-blake3-aes-128-gcm" and .password==$password)' "$new_config" > /dev/null 2>&1 || {
         rm -f "$new_config" "$new_meta"
         fail 'Shadowsocks 配置修改结果校验失败'
         return 1
     }
-    jq -e --arg tag "$tag" --arg name "$name" --arg server "$server" --arg password "$password" --argjson port "$port" 'any(.nodes[]?; .tag==$tag and (.protocol // "vless-reality")=="ss2022" and .name==$name and .server==$server and (.port|tonumber?)==$port and .method=="2022-blake3-aes-128-gcm" and .password==$password)' "$new_meta" > /dev/null 2>&1 || {
+    jq -e --arg tag "$tag" --arg name "$name" --arg server "$server" --arg password "$password" --argjson port "$port" 'any(.nodes[]?; .tag==$tag and .protocol=="ss2022" and .name==$name and .server==$server and .port==$port and .method=="2022-blake3-aes-128-gcm" and .password==$password)' "$new_meta" > /dev/null 2>&1 || {
         rm -f "$new_config" "$new_meta"
         fail 'Shadowsocks 元数据修改结果校验失败'
         return 1
@@ -2214,7 +2221,7 @@ modify_node() {
     local index protocol
     require_core || return 1
     choose_node index '修改' || return 1
-    protocol=$(jq -r --argjson i "$index" '.nodes[$i].protocol // "vless-reality"' "$META_FILE")
+    protocol=$(jq -r --argjson i "$index" '.nodes[$i].protocol' "$META_FILE")
     case "$protocol" in
         vless-reality) modify_vless_node "$index" ;;
         ss2022) modify_ss2022_node "$index" ;;
