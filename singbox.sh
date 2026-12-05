@@ -756,8 +756,21 @@ apply_transaction() {
 }
 
 # === 核心更新与节点管理 ===
+replace_core_binary() {
+    local source_bin="$1" target_bin="$2" tmp_target
+    mkdir -p "${target_bin%/*}" || return 1
+    tmp_target=$(mktemp "${target_bin}.tmp.XXXXXX") || return 1
+    if cp -p "$source_bin" "$tmp_target" 2> /dev/null && chmod 755 "$tmp_target" && mv -f "$tmp_target" "$target_bin"; then
+        return 0
+    fi
+    rm -f "$tmp_target" 2> /dev/null || true
+    return 1
+}
+
 install_core() (
-    local requested="${1:-latest}" temp version arch libc asset_name asset_url digest binary member current installed='' output
+    local requested="${1:-latest}" temp version arch libc asset_name asset_url digest binary current installed='' output
+    local candidate_name idx last_idx verified=0 had_old=0 was_active=0 expected actual member
+    local -a candidates=()
     resolve_core > /dev/null 2>&1 || true
     info '正在检查 sing-box 核心更新'
     temp=$(mktemp -d "$SINGBOX_DIR/.core.XXXXXX") || exit 1
@@ -786,6 +799,8 @@ install_core() (
         x86_64 | amd64) arch=amd64 ;;
         aarch64 | arm64) arch=arm64 ;;
         armv7l | armv7) arch=armv7 ;;
+        riscv64) arch=riscv64 ;;
+        loongarch64 | loong64) arch=loong64 ;;
         *)
             fail "暂不支持架构: $(uname -m)"
             exit 1
@@ -797,66 +812,122 @@ install_core() (
     else
         libc=glibc
     fi
-    if [[ "$libc" == musl ]]; then
-        asset_name=$(jq -er --arg v "$version" --arg a "$arch" '
-            [.assets[] | .name | select(. == ("sing-box-" + $v + "-linux-" + $a + "-musl.tar.gz"))][0]
-            // error("对应架构的 musl 安装包不存在")' "$temp/release.json") || {
-            fail '找不到对应架构安装包'
-            exit 1
-        }
-    else
-        asset_name=$(jq -er --arg v "$version" --arg a "$arch" '
-            ([.assets[] | .name | select(. == ("sing-box-" + $v + "-linux-" + $a + "-glibc.tar.gz"))][0]
-             // [.assets[] | .name | select(. == ("sing-box-" + $v + "-linux-" + $a + ".tar.gz"))][0]
-             // error("对应架构的 glibc 安装包不存在"))' "$temp/release.json") || {
-            fail '找不到对应架构安装包'
-            exit 1
-        }
-    fi
-    asset_url=$(jq -er --arg n "$asset_name" '.assets[] | select(.name == $n) | .browser_download_url' "$temp/release.json") || exit 1
-    digest=$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // empty' "$temp/release.json")
-    get_url "$asset_url" "$temp/package.tar.gz" || {
-        fail '核心下载失败'
-        exit 1
-    }
-    if [[ "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
-        local actual
-        actual=$(sha256sum "$temp/package.tar.gz" | awk '{print $1}')
-        [[ "$actual" == "${digest#sha256:}" ]] || {
-            fail '核心 SHA256 校验失败'
-            exit 1
-        }
-    fi
-    tar -tzf "$temp/package.tar.gz" > "$temp/files" || {
-        fail '核心压缩包无效'
-        exit 1
-    }
-    member=$(awk '/(^|\/)sing-box$/ {print; exit}' "$temp/files")
-    [[ -n "$member" && "$member" != /* && "$member" != *..* ]] || {
-        fail '核心压缩包内容无效'
+    while IFS= read -r candidate_name; do
+        [[ -n "$candidate_name" ]] && candidates+=("$candidate_name")
+    done < <(jq -r --arg v "$version" --arg a "$arch" --arg l "$libc" '
+        (.assets // []) | map(.name) as $names
+        | [("sing-box-" + $v + "-linux-" + $a + ".tar.gz"),
+           ("sing-box-" + $v + "-linux-" + $a + "-" + $l + ".tar.gz")][]
+        | select(. as $n | $names | index($n) != null)' "$temp/release.json")
+    ((${#candidates[@]} > 0)) || {
+        fail '找不到对应架构安装包'
         exit 1
     }
     binary="$temp/sing-box"
-    tar -xOzf "$temp/package.tar.gz" -- "$member" > "$binary" || exit 1
-    chmod 755 "$binary"
-    output=$("$binary" version 2> /dev/null || true)
-    current=$(awk '/^sing-box version[[:space:]]/{print $3; exit}' <<< "$output")
-    [[ "$current" == "$version" ]] || {
-        fail "核心版本不匹配: $current"
+    last_idx=$((${#candidates[@]} - 1))
+    for idx in "${!candidates[@]}"; do
+        asset_name=${candidates[$idx]}
+        asset_url=$(jq -er --arg n "$asset_name" '.assets[] | select(.name == $n) | .browser_download_url' "$temp/release.json") || {
+            ((idx < last_idx)) && {
+                warn "未获取到 $asset_name 下载地址，尝试备选安装包"
+                continue
+            }
+            fail '获取核心下载地址失败'
+            exit 1
+        }
+        digest=$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // empty' "$temp/release.json")
+        rm -f "$temp/package.tar.gz" "$temp/files" "$binary"
+        if ! get_url "$asset_url" "$temp/package.tar.gz"; then
+            ((idx < last_idx)) && {
+                warn "安装包 $asset_name 下载失败，尝试备选安装包"
+                continue
+            }
+            fail '核心下载失败'
+            exit 1
+        fi
+        if [[ "$digest" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
+            expected=${BASH_REMATCH[1],,}
+            actual=$(sha256sum "$temp/package.tar.gz" | awk '{print $1}')
+            actual=${actual,,}
+            [[ "$actual" == "$expected" ]] || {
+                fail '核心 SHA256 校验失败'
+                exit 1
+            }
+        fi
+        if ! tar -tzf "$temp/package.tar.gz" > "$temp/files" 2> /dev/null; then
+            ((idx < last_idx)) && {
+                warn "安装包 $asset_name 压缩包无效，尝试备选安装包"
+                continue
+            }
+            fail '核心压缩包无效'
+            exit 1
+        fi
+        member=$(awk '/(^|\/)sing-box$/ {print; exit}' "$temp/files")
+        if [[ -z "$member" || "$member" == /* || "$member" == *..* ]]; then
+            ((idx < last_idx)) && {
+                warn "安装包 $asset_name 内容无效，尝试备选安装包"
+                continue
+            }
+            fail '核心压缩包内容无效'
+            exit 1
+        fi
+        if ! tar -xOzf "$temp/package.tar.gz" -- "$member" > "$binary" 2> /dev/null; then
+            ((idx < last_idx)) && {
+                warn "安装包 $asset_name 解压失败，尝试备选安装包"
+                continue
+            }
+            fail '核心解压失败'
+            exit 1
+        fi
+        chmod 755 "$binary"
+        output=$("$binary" version 2> /dev/null || true)
+        current=$(awk '/^sing-box version[[:space:]]/{print $3; exit}' <<< "$output")
+        if [[ "$current" == "$version" ]]; then
+            verified=1
+            break
+        fi
+        if ((idx < last_idx)); then
+            warn "安装包 $asset_name 运行或版本校验未通过，尝试备选安装包"
+            continue
+        fi
+        fail "核心版本不匹配: ${current:-未知}"
+        exit 1
+    done
+    ((verified)) || exit 1
+    if [[ -x "$SINGBOX_BIN" ]]; then
+        had_old=1
+        cp -p "$SINGBOX_BIN" "$temp/old" || exit 1
+        svc_active && was_active=1
+    fi
+    replace_core_binary "$binary" "$SINGBOX_BIN" || {
+        fail '替换 sing-box 核心文件失败'
         exit 1
     }
-    if [[ -x "$SINGBOX_BIN" ]]; then
-        cp -p "$SINGBOX_BIN" "$temp/old" || exit 1
-    fi
-    mkdir -p "${SINGBOX_BIN%/*}" || exit 1
-    mv -f "$binary" "$SINGBOX_BIN" || exit 1
-    chmod 755 "$SINGBOX_BIN"
     if [[ -s "$CONFIG_FILE" ]] && ! check_config quiet; then
-        [[ -s "$temp/old" ]] && cp -p "$temp/old" "$SINGBOX_BIN" || rm -f "$SINGBOX_BIN"
-        fail '新核心无法通过当前配置校验，已恢复旧核心'
+        if ((had_old)); then
+            replace_core_binary "$temp/old" "$SINGBOX_BIN" || true
+            fail '新核心无法通过当前配置校验，已恢复旧核心'
+        else
+            rm -f "$SINGBOX_BIN"
+            fail '核心无法通过当前配置校验，已中止安装'
+        fi
         exit 1
     fi
-    success "sing-box 核心已更新至 v$version"
+    if ((was_active)); then
+        if ! svc_restart; then
+            if ((had_old)); then
+                replace_core_binary "$temp/old" "$SINGBOX_BIN" || true
+                svc_restart > /dev/null 2>&1 || true
+            fi
+            fail '新核心重启服务失败，已恢复旧核心'
+            exit 1
+        fi
+        success "sing-box 核心已更新至 v$version，服务已重启"
+    elif ((had_old)); then
+        success "sing-box 核心已更新至 v$version"
+    else
+        success "sing-box 核心已安装 v$version"
+    fi
 )
 
 update_core() {
