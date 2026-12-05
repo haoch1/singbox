@@ -7,7 +7,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
 
 # === 运行时路径与版本 ===
-SCRIPT_VERSION="2.0.1"
+SCRIPT_VERSION="2.1.0"
 SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/haoch1/singbox/main/singbox.sh}"
 SINGBOX_DIR="${SINGBOX_DIR:-/usr/local/etc/sing-box}"
 SINGBOX_BIN="${SINGBOX_BIN:-}"
@@ -433,7 +433,7 @@ direct_service_pid() {
 write_service_unit() {
     if [[ "$INIT_SYSTEM" == systemd ]]; then
         mkdir -p "${SYSTEMD_UNIT%/*}" || return 1
-        printf '%s\n' '[Unit]' 'Description=sing-box service' 'After=network-online.target' 'Wants=network-online.target' '[Service]' "ExecStart=$SINGBOX_BIN run -c $CONFIG_FILE" 'Restart=on-failure' 'RestartSec=3' 'LimitNOFILE=1048576' '[Install]' 'WantedBy=multi-user.target' > "$SYSTEMD_UNIT" || return 1
+        printf '%s\n' '[Unit]' 'Description=sing-box service' 'After=network.target nss-lookup.target network-online.target' 'Wants=network-online.target' '[Service]' "ExecStart=$SINGBOX_BIN run -c $CONFIG_FILE" 'Restart=on-failure' 'RestartSec=3' 'LimitNOFILE=1048576' '[Install]' 'WantedBy=multi-user.target' > "$SYSTEMD_UNIT" || return 1
         chmod 644 "$SYSTEMD_UNIT" || return 1
         svc_reload
     elif [[ "$INIT_SYSTEM" == openrc ]]; then
@@ -514,10 +514,17 @@ core_version() {
     [[ -n "$v" ]] && printf 'v%s' "$v" || printf '未知'
 }
 
+core_version_at_least() {
+    local req_major="$1" req_minor="$2" version="${3:-}"
+    [[ -n "$version" ]] || version=$(core_version)
+    [[ "$version" =~ ^v([0-9]+)\.([0-9]+)\. ]] &&
+        ((10#${BASH_REMATCH[1]} > req_major || (10#${BASH_REMATCH[1]} == req_major && 10#${BASH_REMATCH[2]} >= req_minor)))
+}
+
 init_state() {
     mkdir -p "$SINGBOX_DIR" || return 1
     chmod 700 "$SINGBOX_DIR" 2> /dev/null || true
-    [[ -s "$CONFIG_FILE" ]] || printf '%s\n' '{"log":{"level":"info","timestamp":true},"dns":{"strategy":"prefer_ipv4"},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}]}' > "$CONFIG_FILE"
+    [[ -s "$CONFIG_FILE" ]] || printf '%s\n' '{"log":{"level":"info","timestamp":true},"dns":{"servers":[{"type":"local","tag":"local"}],"strategy":"prefer_ipv4"},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default_domain_resolver":"local"}}' > "$CONFIG_FILE"
     [[ -s "$META_FILE" ]] || printf '%s\n' '{"nodes":[]}' > "$META_FILE"
     jq -e 'type == "object" and (.inbounds|type == "array") and (.outbounds|type == "array")' "$CONFIG_FILE" > /dev/null 2>&1 || {
         fail "配置文件格式无效: $CONFIG_FILE"
@@ -945,31 +952,16 @@ require_core() {
     }
 }
 
-# === AnyTLS 的自签名 TLS 证书和凭据 ===
-require_tls_core() {
-    local version
+# === 核心版本校验与 AnyTLS 自签名 TLS 证书 ===
+require_core_min_version() {
+    local major="$1" minor="$2" label="$3"
     require_core || return 1
-    version=$(core_version)
-    if [[ "$version" =~ ^v([0-9]+)\.([0-9]+)\. ]] &&
-        ((BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 12))); then
-        return 0
-    fi
-    fail 'AnyTLS 需要 sing-box 1.12.0 或更新版本，请先执行菜单 [9]'
+    core_version_at_least "$major" "$minor" && return 0
+    fail "$label 需要 sing-box ${major}.${minor}.0 或更新版本，请先执行菜单 [9] 或 s --update"
 }
 
 valid_password() {
     [[ -n "$1" && ${#1} -le 256 && "$1" != *[[:cntrl:]]* ]]
-}
-
-require_snell_core() {
-    local version
-    require_core || return 1
-    version=$(core_version)
-    if [[ "$version" =~ ^v([0-9]+)\.([0-9]+)\. ]] &&
-        ((BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 14))); then
-        return 0
-    fi
-    fail 'Snell 需要 sing-box 1.14.0 或更新版本，请先执行菜单 [9]'
 }
 
 generate_self_signed_tls() {
@@ -991,10 +983,10 @@ generate_self_signed_tls() {
 
 # === 节点创建的公共输入与候选文件 ===
 read_node_server() {
-    local destination=$1 server_address
-    server_address=$(server_ip_guess)
-    read_input server_address "  服务器地址 (回车使用 ${server_address:-需手动输入}): " || return 1
-    server_address=${server_address:-$(server_ip_guess)}
+    local destination=$1 guessed_ip server_address
+    guessed_ip=$(server_ip_guess)
+    read_input server_address "  服务器地址 (回车使用 ${guessed_ip:-需手动输入}): " || return 1
+    server_address=${server_address:-$guessed_ip}
     while [[ -z "$server_address" ]] || ! valid_text "$server_address"; do
         fail '请输入有效的 IP 或域名'
         read_input server_address '  服务器地址: ' || return 1
@@ -1025,7 +1017,7 @@ create_node_temp_files() {
 }
 
 add_vless_node() {
-    require_core || return 1
+    require_core_min_version 1 12 Vless || return 1
     local server port sni name id tag uuid private public sid current_count
     read_node_server server || return 1
     port="$DEFAULT_PORT"
@@ -1085,7 +1077,7 @@ add_vless_node() {
 }
 
 add_ss2022_node() {
-    require_core || return 1
+    require_core_min_version 1 12 'Shadowsocks 2022' || return 1
     local server port name id tag password current_count new_config new_meta
     read_node_server server || return 1
     port="$DEFAULT_SS_PORT"
@@ -1137,7 +1129,7 @@ add_ss2022_node() {
 }
 
 add_snell_node() {
-    require_snell_core || return 1
+    require_core_min_version 1 14 Snell || return 1
     local server port name psk id tag current_count new_config new_meta
     read_node_server server || return 1
     while true; do
@@ -1164,6 +1156,7 @@ add_snell_node() {
         return 1
     }
     id=$("$SINGBOX_BIN" generate rand --hex 8 2> /dev/null) || return 1
+    [[ "$id" =~ ^[0-9a-f]{16}$ ]] || return 1
     tag="snell-in-$id"
     create_node_temp_files new_config new_meta || return 1
     jq --arg tag "$tag" --arg psk "$psk" --argjson port "$port" --argjson version "$SNELL_VERSION" '
@@ -1192,7 +1185,7 @@ add_snell_node() {
 add_anytls_node() {
     local server port name password id tag
     local new_config new_meta current_count
-    require_tls_core || return 1
+    require_core_min_version 1 12 AnyTLS || return 1
     read_node_server server || return 1
     while true; do
         read_input port "  监听端口 (默认 $DEFAULT_ANYTLS_PORT): " || return 1
@@ -1249,7 +1242,7 @@ add_anytls_node() {
 
 add_node() {
     local protocol
-    require_core || return 1
+    require_core_min_version 1 12 '当前节点配置' || return 1
     printf '\n  请选择协议:\n\n  %s[1]%s Vless\n  %s[2]%s Shadowsocks 2022\n  %s[3]%s AnyTLS\n  %s[4]%s Snell\n  %s[0]%s 返回\n' \
         "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC"
     read_input protocol '  请选择协议: ' || return 1
