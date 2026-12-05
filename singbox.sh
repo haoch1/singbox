@@ -14,9 +14,6 @@ SINGBOX_BIN="${SINGBOX_BIN:-}"
 CORE_INSTALL_BIN="/usr/local/bin/sing-box"
 CONFIG_FILE="$SINGBOX_DIR/config.json"
 META_FILE="$SINGBOX_DIR/nodes.json"
-HY2_NFT_TABLE="singbox_hy2"
-HY2_NFT_MARKER='# singbox managed Hy2 port hopping v1'
-HY2_HOP_INTERVAL=30
 PID_FILE="${SINGBOX_PID_FILE:-/run/sing-box/sing-box.pid}"
 LOG_FILE="${SINGBOX_LOG_FILE:-/var/log/sing-box.log}"
 LOCK_FILE="${SINGBOX_LOCK_FILE:-/run/lock/singbox-manager.lock}"
@@ -31,7 +28,6 @@ OPENRC_UNIT="/etc/init.d/sing-box"
 OPENRC_STARTUP="/etc/runlevels/default/sing-box"
 DEFAULT_PORT=1080
 DEFAULT_SS_PORT=8080
-DEFAULT_HY2_PORT=8080
 DEFAULT_ANYTLS_PORT=1080
 DEFAULT_SNELL_PORT=1080
 SNELL_VERSION=5
@@ -441,10 +437,7 @@ write_service_unit() {
         chmod 644 "$SYSTEMD_UNIT" || return 1
         svc_reload
     elif [[ "$INIT_SYSTEM" == openrc ]]; then
-        printf '%s\n' '#!/sbin/openrc-run' 'description="sing-box service"' "command=\"$SINGBOX_BIN\"" "command_args=\"run -c $CONFIG_FILE\"" 'supervisor="supervise-daemon"' 'respawn_delay=3' "output_log=\"$LOG_FILE\"" "error_log=\"$LOG_FILE\"" 'depend() { use net; after nftables iptables ip6tables; }' > "$OPENRC_UNIT" || return 1
-        if jq -e 'any(.nodes[]; .hy2_hop != null)' "$META_FILE" > /dev/null; then
-            hy2_openrc_restore_block >> "$OPENRC_UNIT" || return 1
-        fi
+        printf '%s\n' '#!/sbin/openrc-run' 'description="sing-box service"' "command=\"$SINGBOX_BIN\"" "command_args=\"run -c $CONFIG_FILE\"" 'supervisor="supervise-daemon"' 'respawn_delay=3' "output_log=\"$LOG_FILE\"" "error_log=\"$LOG_FILE\"" 'depend() { use net; }' > "$OPENRC_UNIT" || return 1
         sh -n "$OPENRC_UNIT" && chmod 755 "$OPENRC_UNIT" || return 1
     fi
 }
@@ -548,30 +541,20 @@ node_fields() {
         .nodes[$i]
         | [.protocol, .server, .port, .name,
            .uuid, .sni, .public_key, .short_id, (if .protocol == "snell" then .psk else .password end),
-           .insecure, .cert_sha256, .obfs_password,
-           (if .hy2_hop != null then "\(.hy2_hop.first)-\(.hy2_hop.last)" else "" end),
-           .hy2_hop.interval]
+           .insecure]
         | .[] | (if . == null then "" else tostring end) + "\u0000"' "$META_FILE"
 }
 
 port_conflict() {
     local port="$1" exclude="${2:-}" mode="${3:-tcp}"
     # 按监听传输检查冲突；TCP 与 UDP 可以使用同一个端口号
-    if [[ "$mode" != tcp ]] && jq -e --argjson p "$port" '
-        any(.nodes[]?; .hy2_hop != null and $p >= .hy2_hop.first and $p <= .hy2_hop.last)
-    ' "$META_FILE" > /dev/null 2>&1; then
-        return 0
-    fi
     jq -e --argjson p "$port" --arg e "$exclude" --arg mode "$mode" '
         .nodes[]? | select(.port == $p and ($e == "" or .tag != $e))
         | .protocol as $protocol
-        | select($mode == "tcp_udp" or $protocol == "ss2022"
-            or ($mode == "udp" and $protocol == "hysteria2")
-            or ($mode == "tcp" and $protocol != "hysteria2"))' "$META_FILE" > /dev/null 2>&1 && return 0
+        | select($mode == "tcp_udp" or $protocol == "ss2022" or $mode == "tcp")' "$META_FILE" > /dev/null 2>&1 && return 0
     jq -e --argjson p "$port" --arg e "$exclude" --arg mode "$mode" '
         .inbounds[]? | select(.listen_port == $p and ($e == "" or .tag != $e))
-        | (if .type == "hysteria2" or .type == "tuic" or .type == "hysteria" then ["udp"]
-           elif .type == "vless" or .type == "anytls" or .type == "snell" then ["tcp"]
+        | (if .type == "vless" or .type == "anytls" or .type == "snell" then ["tcp"]
            elif .network == "tcp" or .network == "udp" then [.network]
            else ["tcp", "udp"] end) as $networks
         | select($mode == "tcp_udp" or ($networks | index($mode)) != null)' "$CONFIG_FILE" > /dev/null 2>&1 && return 0
@@ -618,22 +601,12 @@ build_snell_link() {
         "$(uri_escape "$psk")" "$host" "$port" "$SNELL_VERSION" "$(uri_escape "$name")"
 }
 
-build_tls_link() {
-    local protocol="$1" server="$2" port="$3" password="$4" sni="$5" name="$6"
-    local insecure="$7" fingerprint="$8" obfs_password="$9" host
-    local hop_range="${10}" hop_interval="${11}"
-    if [[ "$protocol" == hysteria2 && ( -z "$fingerprint" || -z "$obfs_password" ) ]]; then
-        fail "节点 [$name] 缺少 Hysteria2 证书指纹或混淆密码"
-        return 1
-    fi
+build_anytls_link() {
+    local server="$1" port="$2" password="$3" sni="$4" name="$5" insecure="$6" host
     host=$(format_server_for_uri "$server")
-    printf '%s://%s@%s:%s/?sni=%s&insecure=%s' "$protocol" "$(uri_escape "$password")" \
-        "$host" "$port" "$(uri_escape "$sni")" "$([[ "$insecure" == true ]] && printf 1 || printf 0)"
-    if [[ "$protocol" == hysteria2 ]]; then
-        printf '&pinSHA256=%s&obfs=salamander&obfs-password=%s' "$(uri_escape "$fingerprint")" "$(uri_escape "$obfs_password")"
-        [[ -z "$hop_range" ]] || printf '&mport=%s&hop_interval=%ss' "$hop_range" "$hop_interval"
-    fi
-    printf '#%s' "$(uri_escape "$name")"
+    printf 'anytls://%s@%s:%s/?sni=%s&insecure=%s#%s' \
+        "$(uri_escape "$password")" "$host" "$port" "$(uri_escape "$sni")" \
+        "$([[ "$insecure" == true ]] && printf 1 || printf 0)" "$(uri_escape "$name")"
 }
 
 build_node_link() {
@@ -658,342 +631,9 @@ build_node_link() {
             ;;
         ss2022) build_ss2022_link "$server" "$port" "$password" "$name" ;;
         snell) build_snell_link "$server" "$port" "$password" "$name" ;;
-        hysteria2 | anytls)
-            build_tls_link "$protocol" "$server" "$port" "$password" "$sni" "$name" \
-                "${fields[9]}" "${fields[10]}" "${fields[11]}" "${fields[12]}" "${fields[13]}"
-            ;;
+        anytls) build_anytls_link "$server" "$port" "$password" "$sni" "$name" "${fields[9]-}" ;;
         *) fail "节点 [$name] 的协议字段缺失或不受支持" ;;
     esac
-}
-
-# === Hysteria2 端口跳跃 ===
-ensure_hy2_nft() (
-    command -v nft > /dev/null 2>&1 && exit 0
-    local output
-    exec 9>&-
-    if ! output=$(
-        if command -v apt-get > /dev/null 2>&1; then
-            apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nftables
-        elif command -v apk > /dev/null 2>&1; then
-            apk add --no-cache nftables
-        elif command -v dnf > /dev/null 2>&1; then
-            dnf install -y nftables
-        elif command -v yum > /dev/null 2>&1; then
-            yum install -y nftables
-        else
-            printf '%s\n' '无法识别包管理器，请安装 nftables'
-            exit 1
-        fi 2>&1
-    ); then
-        fail 'nftables 安装失败'
-        printf '%s\n' "$output" >&2
-        exit 1
-    fi
-    command -v nft > /dev/null 2>&1 || { fail '安装后未找到 nft 命令'; exit 1; }
-)
-
-hy2_hop_plan() {
-    # 规则由节点元数据派生；启用前也检查未纳入管理的核心入站
-    jq -nr --slurpfile config "$1" --slurpfile meta "$2" '
-        def port: type == "number" and . >= 1 and . <= 65535 and floor == .;
-        def udp:
-            .type == "hysteria2" or .type == "hysteria" or .type == "tuic"
-            or (.type != "vless" and .type != "anytls" and .type != "snell" and .network != "tcp");
-        ($config[0].inbounds // []) as $inbounds
-        | [$meta[0].nodes[] | select(.hy2_hop != null)
-            | . as $node | .hy2_hop as $hop
-            | if .protocol == "hysteria2" and (.port | port)
-                and ($hop.first | port) and ($hop.last | port) and $hop.first < $hop.last
-                and ($hop.interval | type == "number" and floor == . and . >= 5 and . <= 3600)
-                and ([$inbounds[] | select(.tag == $node.tag)] | length == 1
-                    and .[0].type == "hysteria2" and .[0].listen_port == $node.port)
-                and all($inbounds[] | select(udp);
-                    (.listen_port < $hop.first or .listen_port > $hop.last))
-              then [$hop.first, $hop.last, .port]
-              else error("invalid or conflicting Hysteria2 port range") end]
-        | sort_by(.[0])
-        | . as $ranges
-        | if any(range(1; length); . as $i | $ranges[$i][0] <= $ranges[$i-1][1])
-          then error("overlapping Hysteria2 port ranges") else .[] | @tsv end
-    ' || fail 'Hy2 端口跳跃配置无效，或与其他 UDP 入站冲突'
-}
-
-hy2_nft_fragment() {
-    local rows="$1" first last port
-    [[ -n "$rows" ]] || return 0
-    printf '%s\n' "$HY2_NFT_MARKER" "create table inet $HY2_NFT_TABLE" "table inet $HY2_NFT_TABLE {" \
-        $'\tchain prerouting {' $'\t\ttype nat hook prerouting priority -100; policy accept;'
-    while IFS=$'\t' read -r first last port; do
-        printf '\t\tiifname != "lo" fib daddr type local udp dport %s-%s redirect to :%s comment "singbox-hy2"\n' "$first" "$last" "$port"
-    done <<< "$rows"
-    printf '\t}\n}\n'
-}
-
-hy2_nft_normalize() {
-    # 不同 nft 版本会用数字或名称显示同一 hook 优先级及地址类型
-    sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/priority dstnat;/priority -100;/; s/fib daddr type 2 /fib daddr type local /'
-}
-
-hy2_nft_loader() {
-    local fragment="$1" config="${SINGBOX_NFT_CONFIG:-/etc/nftables.conf}" include
-    if [[ -z "${SINGBOX_NFT_CONFIG:-}" && ! -f "$config" && -f /etc/nftables.nft ]]; then
-        config=/etc/nftables.nft
-    fi
-    include="include \"${fragment%.nft}*.nft\""
-    # 已接入完整重载的服务器继续检查其配置。独立应用规则时不要求接入
-    if [[ ! -r "$config" ]] || ! awk -v include="$include" '
-        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-        /^flush ruleset;?$/ { flushed=1; included=0 }
-        $0 == include && flushed { included++ }
-        END { exit !(included == 1) }
-    ' "$config"; then
-        return 0
-    fi
-    printf '%s\n' "$config"
-}
-
-hy2_nft_boot_hook() (
-    local enabled="$1" dir="$SYSTEMD_UNIT.d" hook text temp had_hook=0
-    if [[ "$INIT_SYSTEM" == openrc ]]; then
-        hy2_openrc_boot_hook "$enabled"
-        exit $?
-    fi
-    [[ "$INIT_SYSTEM" == systemd ]] || exit 0
-    hook="$dir/50-singbox-hy2.conf"
-    [[ "$enabled" == 1 || -e "$hook" || -L "$hook" ]] || exit 0
-    if [[ ! "$SINGBOX_DIR" =~ ^/[a-zA-Z0-9_./+-]+$ ]]; then
-        fail '配置目录路径无法用于 Hy2 开机恢复'
-        exit 1
-    fi
-    text=$(printf '%s\n' '# singbox managed Hy2 restore v1' '[Unit]' 'After=nftables.service' '[Service]' \
-        "ExecStartPre=-:/bin/sh -c 'test ! -f \"\$1\" || nft list table inet $HY2_NFT_TABLE >/dev/null 2>&1 || exec nft -f \"\$1\"' hy2-restore $SINGBOX_DIR/hy2-hopping.nft")
-    if [[ -e "$hook" || -L "$hook" ]]; then
-        [[ -f "$hook" && ! -L "$hook" && ! -L "$dir" && $(cat -- "$hook") == "$text" ]] || {
-            fail "无法确认 Hy2 开机恢复配置归属：$hook"
-            exit 1
-        }
-        had_hook=1
-    fi
-    [[ "$enabled" != "$had_hook" ]] || exit 0
-    if [[ "$enabled" == 1 ]]; then
-        [[ ! -L "$dir" && -f "$SYSTEMD_UNIT" ]] && check_uninstall_services || {
-            fail '未找到由脚本管理的 sing-box systemd 服务'
-            exit 1
-        }
-        [[ -d "$dir" ]] || mkdir -m 755 -- "$dir" || exit 1
-    fi
-    temp=$(mktemp "$dir/.hy2-hook.XXXXXX") || exit 1
-    trap 'rm -f -- "$temp"' EXIT
-    if ((had_hook)); then
-        mv -f -- "$hook" "$temp" || exit 1
-    else
-        printf '%s\n' "$text" > "$temp" && chmod 644 "$temp" && mv -f -- "$temp" "$hook" || exit 1
-    fi
-    if ! systemctl daemon-reload > /dev/null 2>&1 9>&-; then
-        if ((had_hook)); then
-            if ! mv -f -- "$temp" "$hook"; then
-                trap - EXIT
-                fail "Hy2 开机恢复配置的备份保留在 $temp"
-                exit 1
-            fi
-        else
-            rm -f -- "$hook" || exit 1
-        fi
-        fail '重新加载 systemd 配置失败'
-        exit 1
-    fi
-    if ((had_hook)); then
-        rm -f -- "$temp" || exit 1
-        rmdir -- "$dir" 2> /dev/null || true
-    fi
-)
-
-hy2_openrc_restore_block() {
-    printf '%s\n' '# singbox managed Hy2 restore begin' 'start_pre() {' \
-        "    [ ! -f '$SINGBOX_DIR/hy2-hopping.nft' ] || nft list table inet $HY2_NFT_TABLE >/dev/null 2>&1 || nft -f '$SINGBOX_DIR/hy2-hopping.nft'" \
-        '    return 0' '}' '# singbox managed Hy2 restore end'
-}
-
-hy2_openrc_boot_hook() (
-    local enabled="$1" current block temp
-    [[ -e "$OPENRC_UNIT" || -L "$OPENRC_UNIT" || "$enabled" == 1 ]] || exit 0
-    [[ "$SINGBOX_DIR" =~ ^/[a-zA-Z0-9_./+-]+$ && -f "$OPENRC_UNIT" && ! -L "$OPENRC_UNIT" ]] \
-        && check_uninstall_services || { fail '无法确认 sing-box OpenRC 服务归属'; exit 1; }
-    block=$(hy2_openrc_restore_block) || exit 1
-    current=$(sed -n '/^# singbox managed Hy2 restore begin$/,/^# singbox managed Hy2 restore end$/p' "$OPENRC_UNIT")
-    [[ -z "$current" || "$current" == "$block" ]] || { fail 'Hy2 OpenRC 恢复配置包含外部修改'; exit 1; }
-    [[ "$enabled" != 1 || "$current" != "$block" ]] || exit 0
-    [[ "$enabled" != 0 || -n "$current" ]] || exit 0
-    temp=$(mktemp "$OPENRC_UNIT.hy2.XXXXXX") || exit 1
-    trap 'rm -f -- "$temp"' EXIT
-    sed '/^# singbox managed Hy2 restore begin$/,/^# singbox managed Hy2 restore end$/d' "$OPENRC_UNIT" > "$temp" || exit 1
-    if [[ "$enabled" == 1 ]]; then
-        grep -Eq '^[[:space:]]*start_pre[[:space:]]*\(' "$temp" && { fail 'OpenRC 服务已有外部启动钩子'; exit 1; }
-        printf '%s\n' "$block" >> "$temp" || exit 1
-    fi
-    sh -n "$temp" && chmod 755 "$temp" && mv -f -- "$temp" "$OPENRC_UNIT"
-)
-
-hy2_nft_check_conflicts() {
-    local rows="$1" ruleset="$2" sockets first last port legacy
-    sockets=$(ss -H -lun) || { fail '无法检查 UDP 监听端口'; return 1; }
-    for legacy in /proc/net/ip_tables_names /proc/net/ip6_tables_names; do
-        if [[ -r "$legacy" ]] && grep -qx nat "$legacy"; then
-            fail '检测到旧版 iptables NAT，无法安全检查转发冲突'
-            return 1
-        fi
-    done
-    while IFS=$'\t' read -r first last port; do
-        if awk -v a="$first" -v b="$last" '
-            { p=$4; sub(/^.*:/, "", p); if (p ~ /^[0-9]+$/ && p >= a && p <= b) found=1 }
-            END { exit !found }
-        ' <<< "$sockets"; then
-            fail "UDP 范围 $first-$last 内已有监听端口"
-            return 1
-        fi
-        # 对无法判断范围的外部 NAT 或 TProxy 规则保守报冲突
-        jq -e --arg t "$HY2_NFT_TABLE" --argjson a "$first" --argjson b "$last" '
-            def overlaps:
-                if type == "number" then . >= $a and . <= $b
-                elif type == "object" and has("range") and all(.range[]; type == "number")
-                    then .range[0] <= $b and .range[1] >= $a
-                elif type == "object" and has("set") then any(.set[]; overlaps)
-                else true end;
-            any(.nftables[] | .rule // empty | select(.family != "inet" or .table != $t);
-                any(.expr[]; has("dnat") or has("redirect") or has("tproxy")
-                    or (.xt.type == "target" and (.xt.name == "DNAT" or .xt.name == "REDIRECT" or .xt.name == "TPROXY")))
-                and (any(.expr[] | .match // empty;
-                    .left.payload.protocol == "tcp"
-                    or (.op == "==" and .left.meta.key == "l4proto" and (.right == "tcp" or .right == 6))
-                    or ((.op == "==" or .op == "in") and .left.payload.protocol == "udp"
-                        and .left.payload.field == "dport" and (.right | overlaps | not))) | not))
-            | not
-        ' <<< "$ruleset" > /dev/null || {
-            fail "UDP 范围 $first-$last 与外部 nftables 转发冲突，或无法确认无冲突"
-            return 1
-        }
-    done <<< "$rows"
-}
-
-hy2_nft_sync() (
-    local rows="$1" old_rows="${2:-}" fragment="$SINGBOX_DIR/hy2-hopping.nft"
-    local previous='' previous_rows='' desired='' ruleset live='' handle expected='' loader='' temp
-    local had_hook=0 want_hook=0 hook="$SYSTEMD_UNIT.d/50-singbox-hy2.conf"
-    [[ -n "$rows" ]] && want_hook=1
-    [[ -e "$hook" || -L "$hook" ]] && had_hook=1
-    if [[ "$INIT_SYSTEM" == openrc ]] && grep -qx '# singbox managed Hy2 restore begin' "$OPENRC_UNIT" 2> /dev/null; then
-        had_hook=1
-    fi
-    if [[ -z "$rows" && -z "$old_rows" && ! -e "$fragment" && ! -L "$fragment" ]]; then
-        hy2_nft_boot_hook 0
-        exit $?
-    fi
-    if [[ -e "$fragment" || -L "$fragment" ]]; then
-        [[ -f "$fragment" && ! -L "$fragment" ]] || { fail 'Hy2 规则文件归属不明'; exit 1; }
-        previous=$(cat -- "$fragment") || exit 1
-        previous_rows=$(sed -nE 's/^[[:space:]]*iifname != "lo" fib daddr type local udp dport ([0-9]{1,5})-([0-9]{1,5}) redirect to :([0-9]{1,5}) comment "singbox-hy2"$/\1\t\2\t\3/p' "$fragment")
-        [[ -n "$previous_rows" && "$previous" == "$(hy2_nft_fragment "$previous_rows")" ]] || {
-            fail 'Hy2 规则文件与脚本生成的格式不符，未覆盖'
-            exit 1
-        }
-    fi
-    ensure_hy2_nft || exit 1
-    ruleset=$(nft -j list ruleset 2> /dev/null) || { fail '需要 nftables 和访问防火墙的权限'; exit 1; }
-    handle=$(jq -r --arg t "$HY2_NFT_TABLE" '
-        .nftables[] | .table // empty | select(.family == "inet" and .name == $t) | .handle
-    ' <<< "$ruleset") || exit 1
-    if [[ -n "$handle" ]]; then
-        [[ "$handle" =~ ^[0-9]+$ ]] || { fail '无法识别 Hy2 规则表句柄'; exit 1; }
-        live=$(nft -nn list table inet "$HY2_NFT_TABLE" | hy2_nft_normalize) || exit 1
-        # 持久文件缺失时，仍可用事务开始时的节点配置确认规则归属
-        expected=$(sed '1,2d' <<< "${previous:-$(hy2_nft_fragment "$old_rows")}" | hy2_nft_normalize)
-        [[ -n "$expected" && "$live" == "$expected" ]] || {
-            fail "nftables 表 $HY2_NFT_TABLE 包含未确认归属的内容，未修改"
-            exit 1
-        }
-    fi
-    desired=$(hy2_nft_fragment "$rows") || exit 1
-    expected=$(sed '1,2d' <<< "$desired" | hy2_nft_normalize)
-    if [[ "$live" == "$expected" && "$previous" == "$desired" ]]; then
-        hy2_nft_boot_hook "$want_hook"
-        exit $?
-    fi
-    if [[ -n "$rows" ]]; then
-        loader=$(hy2_nft_loader "$fragment") && hy2_nft_check_conflicts "$rows" "$ruleset" || exit 1
-    fi
-    temp=$(mktemp -d "$SINGBOX_DIR/.recovery.XXXXXX") || exit 1
-    trap 'rm -f -- "$temp/batch" "$temp/next" "$temp/previous"; rmdir -- "$temp"' EXIT
-    {
-        [[ -z "$handle" ]] || printf 'delete table inet handle %s\n' "$handle"
-        [[ -z "$desired" ]] || printf '%s\n' "$desired"
-    } > "$temp/batch" || exit 1
-    nft -c -f "$temp/batch" || { fail 'Hy2 转发规则校验失败'; exit 1; }
-    [[ -z "$previous" ]] || cp -p -- "$fragment" "$temp/previous" || exit 1
-    if [[ -n "$desired" ]]; then
-        printf '%s\n' "$desired" > "$temp/next" && mv -f -- "$temp/next" "$fragment" || exit 1
-    else
-        rm -f -- "$fragment" || exit 1
-    fi
-    if { [[ -n "$loader" ]] && ! nft -c -f "$loader"; } \
-        || ! hy2_nft_boot_hook "$want_hook" || ! nft -f "$temp/batch"; then
-        if [[ -n "$previous" ]]; then
-            if ! mv -f -- "$temp/previous" "$fragment"; then
-                trap - EXIT
-                fail "规则文件恢复失败，备份保留在 $temp/previous"
-                exit 1
-            fi
-        else
-            rm -f -- "$fragment" || { fail "规则文件恢复失败，请检查 $fragment"; exit 1; }
-        fi
-        hy2_nft_boot_hook "$had_hook" || warn 'Hy2 开机恢复配置回滚失败'
-        fail 'Hy2 转发规则应用失败，已恢复原规则文件'
-        exit 1
-    fi
-)
-
-hy2_default_hop_range() {
-    local port="$1" reserved sockets
-    reserved=$(jq -nr --argjson port "$port" --slurpfile config "$CONFIG_FILE" --slurpfile meta "$META_FILE" '
-        [[$port,$port]]
-        + [$config[0].inbounds[] | .listen_port | numbers | [.,.]]
-        + [$meta[0].nodes[] | .hy2_hop // empty | [.first,.last]]
-        | .[] | @tsv
-    ') || return 1
-    sockets=$(ss -H -lun) || return 1
-    awk '
-        NR == FNR { if (NF == 2) { first[FNR]=$1; last[FNR]=$2 }; next }
-        { p=$4; sub(/^.*:/, "", p); if (p ~ /^[0-9]+$/) { first[NR]=p; last[NR]=p } }
-        END {
-            for (a=20000; a<=50000; a+=10000) {
-                b=a+9999; available=1
-                for (i in first) if (first[i] <= b && last[i] >= a) { available=0; break }
-                if (available) { printf "%d-%d\n", a, b; exit }
-            }
-            exit 1
-        }
-    ' <(printf '%s\n' "$reserved") <(printf '%s\n' "$sockets")
-}
-
-read_hy2_hop_values() {
-    # 将验证后的范围和间隔写回添加或编辑动作的局部变量
-    local range="$1" default_interval="$2" value
-    if [[ ! "$range" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
-        fail '请输入连续 UDP 端口范围，例如 20000-29999'
-        return 1
-    fi
-    first=$((10#${BASH_REMATCH[1]}))
-    last=$((10#${BASH_REMATCH[2]}))
-    if ((first < 1 || last > 65535 || first >= last)); then
-        fail '范围必须包含至少两个有效端口，且起始端口小于结束端口'
-        return 1
-    fi
-    read_input value "  切换间隔 (秒，默认 $default_interval): " || return 1
-    value=${value:-$default_interval}
-    if [[ ! "$value" =~ ^[0-9]{1,4}$ ]] || ((10#$value < 5 || 10#$value > 3600)); then
-        fail '切换间隔应为 5–3600 秒'
-        return 1
-    fi
-    interval=$((10#$value))
 }
 
 check_config() {
@@ -1019,11 +659,8 @@ check_config() {
 apply_transaction() {
     # 同时备份配置、元数据和服务单元，以便失败后恢复一致状态
     local new_config="$1" new_meta="$2" count="$3" backup active=0 enabled=0 rollback_ok=1 unit_path unit_exists=0 service_changed=0
-    local old_hop_plan new_hop_plan
     # 先校验候选配置，避免将无效证书或协议字段写入正在运行的配置
     check_config quiet "$new_config" || return 1
-    old_hop_plan=$(hy2_hop_plan "$CONFIG_FILE" "$META_FILE") || return 1
-    new_hop_plan=$(hy2_hop_plan "$new_config" "$new_meta") || return 1
     backup=$(mktemp -d "$SINGBOX_DIR/.recovery.XXXXXX") || {
         fail '无法创建事务备份'
         return 1
@@ -1113,11 +750,6 @@ apply_transaction() {
             rollback_transaction
             return 1
         fi
-    fi
-    # 先确认新监听已生效，再切换转发。失败时 nft 批次保持原状，节点事务回滚
-    if [[ "$old_hop_plan" != "$new_hop_plan" ]] && ! hy2_nft_sync "$new_hop_plan" "$old_hop_plan"; then
-        rollback_transaction
-        return 1
     fi
     rm -rf "$backup"
     return 0
@@ -1242,7 +874,7 @@ require_core() {
     }
 }
 
-# === Hysteria2 与 AnyTLS 的证书和凭据 ===
+# === AnyTLS 的自签名 TLS 证书和凭据 ===
 require_tls_core() {
     local version
     require_core || return 1
@@ -1251,7 +883,7 @@ require_tls_core() {
         ((BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 12))); then
         return 0
     fi
-    fail 'Hysteria2 和 AnyTLS 需要 sing-box 1.12.0 或更新版本，请先执行菜单 [9]'
+    fail 'AnyTLS 需要 sing-box 1.12.0 或更新版本，请先执行菜单 [9]'
 }
 
 valid_password() {
@@ -1269,14 +901,8 @@ require_snell_core() {
     fail 'Snell 需要 sing-box 1.14.0 或更新版本，请先执行菜单 [9]'
 }
 
-certificate_fingerprint() {
-    # 对叶证书 DER 求 SHA-256，与 Hysteria2 URI 的 pinSHA256 定义一致
-    printf '%s\n' "$1" | awk '/-----BEGIN CERTIFICATE-----/{body=1; next} /-----END CERTIFICATE-----/{exit} body{print}' |
-        base64 -d | sha256sum | awk '{print $1}'
-}
-
 generate_self_signed_tls() {
-    local protocol="$1" sni="$2" pair certificate private
+    local sni="$1" pair certificate private
     pair=$("$SINGBOX_BIN" generate tls-keypair "$sni" --months 120 2> /dev/null) || {
         fail '生成 TLS 证书失败'
         return 1
@@ -1288,11 +914,8 @@ generate_self_signed_tls() {
         return 1
     }
     # 证书随节点配置进入原有事务，删除节点时同步清除，无额外文件或 ACME 监听端口
-    NEW_TLS_JSON=$(jq -cn --arg sni "$sni" --arg cert "$certificate" --arg key "$private" --arg protocol "$protocol" '
-        {enabled:true,server_name:$sni,certificate:[$cert],key:[$key]}
-        + (if $protocol == "hysteria2" then {alpn:["h3"]} else {} end)') || return 1
-    NEW_TLS_FINGERPRINT=$(certificate_fingerprint "$certificate") || return 1
-    [[ "$NEW_TLS_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || return 1
+    NEW_TLS_JSON=$(jq -cn --arg sni "$sni" --arg cert "$certificate" --arg key "$private" '
+        {enabled:true,server_name:$sni,certificate:[$cert],key:[$key]}') || return 1
 }
 
 # === 节点创建的公共输入与候选文件 ===
@@ -1495,47 +1118,26 @@ add_snell_node() {
     fi
 }
 
-add_tls_node() {
-    local protocol="$1" label default_port mode server port name password id tag
-    local new_config new_meta current_count obfs_password=''
-    local range default_range range_hint='需手动输入' first=0 last=0 interval=$HY2_HOP_INTERVAL
+add_anytls_node() {
+    local server port name password id tag
+    local new_config new_meta current_count
     require_tls_core || return 1
-    if [[ "$protocol" == hysteria2 ]]; then
-        label=Hysteria2
-        default_port=$DEFAULT_HY2_PORT
-        mode=udp
-    else
-        label=AnyTLS
-        default_port=$DEFAULT_ANYTLS_PORT
-        mode=tcp
-    fi
     read_node_server server || return 1
     while true; do
-        read_input port "  监听端口 (默认 $default_port): " || return 1
-        port=${port:-$default_port}
+        read_input port "  监听端口 (默认 $DEFAULT_ANYTLS_PORT): " || return 1
+        port=${port:-$DEFAULT_ANYTLS_PORT}
         valid_port "$port" || {
             fail '端口应为 1–65535'
             continue
         }
         port=$((10#$port))
-        port_conflict "$port" '' "$mode" && {
-            fail "${mode^^} 端口 $port 已被占用"
+        port_conflict "$port" '' tcp && {
+            fail "TCP 端口 $port 已被占用"
             continue
         }
         break
     done
-    read_node_name name "$label-$port" || return 1
-    if [[ "$protocol" == hysteria2 ]]; then
-        if default_range=$(hy2_default_hop_range "$port"); then
-            range_hint="默认 $default_range"
-        fi
-        read_input range "  跳跃端口 ($range_hint，0 关闭): " || return 1
-        range=${range:-$default_range}
-        if [[ "$range" != 0 ]]; then
-            ensure_hy2_nft || return 1
-            read_hy2_hop_values "$range" "$HY2_HOP_INTERVAL" || return 1
-        fi
-    fi
+    read_node_name name "AnyTLS-$port" || return 1
     password=$("$SINGBOX_BIN" generate rand --hex 32 2> /dev/null) || {
         fail '生成节点密码失败'
         return 1
@@ -1544,38 +1146,22 @@ add_tls_node() {
         fail '生成节点密码失败'
         return 1
     }
-    if [[ "$protocol" == hysteria2 ]]; then
-        obfs_password=$("$SINGBOX_BIN" generate rand --hex 32 2> /dev/null) || {
-            fail '生成混淆密码失败'
-            return 1
-        }
-        [[ "$obfs_password" =~ ^[0-9a-f]{64}$ ]] || {
-            fail '生成混淆密码失败'
-            return 1
-        }
-    fi
-    generate_self_signed_tls "$protocol" "$server" || return 1
+    generate_self_signed_tls "$server" || return 1
     id=$("$SINGBOX_BIN" generate rand --hex 8 2> /dev/null) || return 1
     [[ "$id" =~ ^[0-9a-f]{16}$ ]] || return 1
-    tag="$protocol-in-$id"
+    tag="anytls-in-$id"
     create_node_temp_files new_config new_meta || return 1
-    jq --arg protocol "$protocol" --arg tag "$tag" --arg password "$password" \
-        --arg obfs_password "$obfs_password" --argjson port "$port" --argjson tls "$NEW_TLS_JSON" '
-        .inbounds += [{type:$protocol,tag:$tag,listen:"::",listen_port:$port,
-            users:[{password:$password}],tls:$tls}
-            + (if $protocol == "hysteria2" then {obfs:{type:"salamander",password:$obfs_password}} else {} end)]' \
+    jq --arg tag "$tag" --arg password "$password" --argjson port "$port" --argjson tls "$NEW_TLS_JSON" '
+        .inbounds += [{type:"anytls",tag:$tag,listen:"::",listen_port:$port,
+            users:[{password:$password}],tls:$tls}]' \
         "$CONFIG_FILE" > "$new_config" || {
         rm -f "$new_config" "$new_meta"
         return 1
     }
-    jq --arg protocol "$protocol" --arg id "$id" --arg tag "$tag" --arg name "$name" --arg server "$server" \
-        --arg password "$password" --arg sni "$server" \
-        --arg fingerprint "$NEW_TLS_FINGERPRINT" --arg obfs_password "$obfs_password" --argjson port "$port" \
-        --argjson first "$first" --argjson last "$last" --argjson interval "$interval" '
-        .nodes += [{protocol:$protocol,id:$id,tag:$tag,name:$name,server:$server,port:$port,password:$password,
-            sni:$sni,insecure:true,cert_sha256:$fingerprint}
-            + (if $protocol == "hysteria2" then {obfs_password:$obfs_password} else {} end)
-            + (if $first > 0 then {hy2_hop:{first:$first,last:$last,interval:$interval}} else {} end)]' \
+    jq --arg id "$id" --arg tag "$tag" --arg name "$name" --arg server "$server" \
+        --arg password "$password" --arg sni "$server" --argjson port "$port" '
+        .nodes += [{protocol:"anytls",id:$id,tag:$tag,name:$name,server:$server,port:$port,
+            password:$password,sni:$sni,insecure:true}]' \
         "$META_FILE" > "$new_meta" || {
         rm -f "$new_config" "$new_meta"
         return 1
@@ -1593,15 +1179,14 @@ add_tls_node() {
 add_node() {
     local protocol
     require_core || return 1
-    printf '\n  请选择协议:\n\n  %s[1]%s Vless\n  %s[2]%s Shadowsocks 2022\n  %s[3]%s AnyTLS\n  %s[4]%s Hysteria2\n  %s[5]%s Snell\n  %s[0]%s 返回\n' \
-        "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC"
+    printf '\n  请选择协议:\n\n  %s[1]%s Vless\n  %s[2]%s Shadowsocks 2022\n  %s[3]%s AnyTLS\n  %s[4]%s Snell\n  %s[0]%s 返回\n' \
+        "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC"
     read_input protocol '  请选择协议: ' || return 1
     case "$protocol" in
         1) add_vless_node ;;
         2) add_ss2022_node ;;
-        3) add_tls_node anytls ;;
-        4) add_tls_node hysteria2 ;;
-        5) add_snell_node ;;
+        3) add_anytls_node ;;
+        4) add_snell_node ;;
         0 | '') MENU_CANCELLED=1; return 0 ;;
         *)
             fail '无效选择'
@@ -2063,48 +1648,9 @@ apply_password_node_update() {
     fi
 }
 
-save_hy2_hop_config() (
-    local index="$1" first="$2" last="$3" interval="$4" candidate before after
-    before=$(hy2_hop_plan "$CONFIG_FILE" "$META_FILE") || exit 1
-    candidate=$(mktemp "$SINGBOX_DIR/.meta.XXXXXX") || exit 1
-    trap 'rm -f -- "$candidate"' EXIT
-    jq --argjson i "$index" --argjson first "$first" --argjson last "$last" --argjson interval "$interval" '
-        if .nodes[$i].protocol != "hysteria2" then error("not a Hysteria2 node")
-        elif $first == 0 then del(.nodes[$i].hy2_hop)
-        else .nodes[$i].hy2_hop = {first:$first,last:$last,interval:$interval} end
-    ' "$META_FILE" > "$candidate" || exit 1
-    after=$(hy2_hop_plan "$CONFIG_FILE" "$candidate") || exit 1
-    hy2_nft_sync "$after" "$before" || exit 1
-    if ! mv -f -- "$candidate" "$META_FILE"; then
-        hy2_nft_sync "$before" "$after" || warn 'Hy2 转发回滚失败，请检查 nftables 规则'
-        fail '节点元数据保存失败'
-        exit 1
-    fi
-)
-
-modify_hy2_hop() {
-    local index="$1" range interval first=0 last=0 current current_interval
-    current=$(jq -r --argjson i "$index" '
-        .nodes[$i].hy2_hop // empty | "\(.first)-\(.last)"
-    ' "$META_FILE") || return 1
-    current_interval=$(jq -r --argjson i "$index" --argjson default "$HY2_HOP_INTERVAL" \
-        '.nodes[$i].hy2_hop.interval // $default' "$META_FILE") || return 1
-    read_input range "  跳跃端口 (当前 ${current:-关闭}，0 关闭，回车保持): " || return 1
-    range=${range:-${current:-0}}
-    interval=$current_interval
-    if [[ "$range" != 0 ]]; then
-        read_hy2_hop_values "$range" "$current_interval" || return 1
-    else
-        [[ -n "$current" ]] || return 0
-    fi
-    [[ "$range" != "$current" || "$interval" != "$current_interval" ]] || return 0
-    save_hy2_hop_config "$index" "$first" "$last" "$interval" || return 1
-    return 0
-}
-
 modify_password_node() {
     local index="$1" tag protocol name server port password
-    local choice value field old_value network credential_label
+    local choice value field old_value credential_label
     local -a fields
     tag=$(jq -r --argjson i "$index" '.nodes[$i].tag' "$META_FILE")
     while true; do
@@ -2115,17 +1661,11 @@ modify_password_node() {
         port=${fields[2]-}
         name=${fields[3]-}
         password=${fields[8]-}
-        network=tcp
-        [[ "$protocol" != hysteria2 ]] || network=udp
         credential_label=密码
         [[ "$protocol" != snell ]] || credential_label=PSK
         printf '\n  当前节点: %s%s%s (%s) @ %s%s%s\n\n' "$GREEN" "$name" "$NC" "$protocol" "$BLUE" "$port" "$NC"
-        printf '  %s[1]%s 修改节点名称\n  %s[2]%s 修改客户端连接地址\n  %s[3]%s 修改监听端口\n  %s[4]%s 修改%s\n' \
-            "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$credential_label"
-        if [[ "$protocol" == hysteria2 ]]; then
-            printf '  %s[5]%s 端口跳跃\n' "$GREEN" "$NC"
-        fi
-        printf '  %s[0]%s 返回\n' "$GREEN" "$NC"
+        printf '  %s[1]%s 修改节点名称\n  %s[2]%s 修改客户端连接地址\n  %s[3]%s 修改监听端口\n  %s[4]%s 修改%s\n  %s[0]%s 返回\n' \
+            "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$GREEN" "$NC" "$credential_label" "$GREEN" "$NC"
         read_input choice '  请选择修改项: ' || return 1
         case "$choice" in
             0 | '') MENU_CANCELLED=1; return 0 ;;
@@ -2162,8 +1702,8 @@ modify_password_node() {
                     continue
                 }
                 value=$((10#$value))
-                if ((value != port)) && port_conflict "$value" "$tag" "$network"; then
-                    fail "${network^^} 端口 $value 已被占用"
+                if ((value != port)) && port_conflict "$value" "$tag" tcp; then
+                    fail "TCP 端口 $value 已被占用"
                     pause_node_menu || return 1
                     continue
                 fi
@@ -2188,17 +1728,6 @@ modify_password_node() {
                 printf '  %s：%s\n' "$credential_label" "$value"
                 old_value=$password
                 password=$value
-                ;;
-            5)
-                if [[ "$protocol" != hysteria2 ]]; then
-                    fail '无效选择'
-                    pause_node_menu || return 1
-                    continue
-                fi
-                modify_hy2_hop "$index"
-                ((MENU_CANCELLED || INPUT_EOF)) && return 1
-                pause_node_menu || return 1
-                continue
                 ;;
             *)
                 fail '无效选择'
@@ -2225,7 +1754,7 @@ modify_node() {
     case "$protocol" in
         vless-reality) modify_vless_node "$index" ;;
         ss2022) modify_ss2022_node "$index" ;;
-        hysteria2 | anytls | snell) modify_password_node "$index" ;;
+        anytls | snell) modify_password_node "$index" ;;
         *)
             fail '节点协议不受支持'
             return 1
@@ -2283,13 +1812,11 @@ clear_nodes() {
 }
 # === 服务菜单动作、脚本更新与卸载 ===
 start_service() {
-    local hop_plan
     (($(node_count) > 0)) || {
         warn '暂无节点，无法启动 sing-box'
         return 1
     }
     require_core || return 1
-    hop_plan=$(hy2_hop_plan "$CONFIG_FILE" "$META_FILE") && hy2_nft_sync "$hop_plan" || return 1
     write_service_unit || return 1
     if ! svc_enabled; then
         svc_enable || {
@@ -2315,13 +1842,11 @@ stop_service() {
     success 'sing-box 已停止，开机自启已关闭'
 }
 restart_service() {
-    local hop_plan
     (($(node_count) > 0)) || {
         warn '暂无节点，无法重启 sing-box'
         return 1
     }
     require_core || return 1
-    hop_plan=$(hy2_hop_plan "$CONFIG_FILE" "$META_FILE") && hy2_nft_sync "$hop_plan" || return 1
     write_service_unit || return 1
     if ! svc_enabled; then
         svc_enable || {
@@ -2464,7 +1989,7 @@ remove_uninstall_paths() {
 }
 
 uninstall() {
-    local leftover hop_plan=''
+    local leftover
     confirm_action '确认卸载 sing-box、全部节点、备份和管理脚本？' || return 1
     check_uninstall_services || return 1
     if ! svc_stop; then
@@ -2479,11 +2004,6 @@ uninstall() {
         fail 'sing-box 服务或开机自启仍未关闭，未执行卸载'
         return 1
     fi
-    if [[ -f "$CONFIG_FILE" && -f "$META_FILE" ]]; then
-        hop_plan=$(hy2_hop_plan "$CONFIG_FILE" "$META_FILE" 2> /dev/null) || hop_plan=''
-    fi
-    hy2_nft_sync '' "$hop_plan" || return 1
-    remove_uninstall_paths -f "$OPENRC_UNIT".hy2.?????? || return 1
     remove_uninstall_paths -f "$SYSTEMD_UNIT" "$SYSTEMD_UNIT.bak" "$SYSTEMD_STARTUP" "$OPENRC_UNIT" "$OPENRC_UNIT.bak" "$OPENRC_STARTUP" || return 1
     if [[ "$INIT_SYSTEM" == systemd ]]; then
         systemctl daemon-reload > /dev/null 2>&1 9>&- || {
