@@ -1,130 +1,111 @@
 # singbox
 
-Linux sing-box 节点管理脚本，支持 Vless、Shadowsocks 2022、AnyTLS、Hysteria2、Snell 和端口跳跃，提供服务控制与核心更新
+面向 Linux 服务器的 `sing-box`（`>= 1.12.0`，Snell v5 需 `>= 1.14.0`）单文件节点与服务管理脚本（当前版本：`2.1.0`）。
 
-管理脚本版本：`2.0.1`
+本脚本专注于提供精简、确定性的服务端运维能力，内置独占文件锁、变更前配置语法校验、事务级原子替换与失败自动回滚机制，避免异常中断或无效配置导致服务不可用。
 
-## 安装与运行
+## 适用范围与运行环境
 
-脚本运行于 Linux，需使用 Bash 并具有 root 权限。所需依赖通过系统包管理器安装
+- **脚本版本**：`2.1.0`
+- **内核要求**：`sing-box >= 1.12.0`；使用 Snell v5 协议时需 `sing-box >= 1.14.0`
+- **支持架构**：`x86_64`（`amd64`）、`aarch64`（`arm64`）、`armv7l`（`armv7`）、`riscv64`、`loongarch64`（`loong64`）
+- **Init 系统**：支持 `systemd`、`OpenRC`，亦可在无 Init 守护进程的容器环境中以前台进程及 PID 文件方式独立运行
+- **包管理器与依赖**：自动识别 `apt-get`、`apk`、`dnf`、`yum`，按需安装 `bash`、`ca-certificates`、`curl`、`jq`、`tar`、`coreutils`（`sha256sum`、`base64`、`timeout`）、`util-linux`（`flock`）、`iproute2` / `iproute`（`ss`）及 `procps` / `procps-ng`
 
-```sh
+## 安装与执行
+
+以 `root` 权限执行以下命令安装管理脚本至 `/usr/local/bin/s` 并进入交互界面：
+
+```bash
 (curl -LfsS https://raw.githubusercontent.com/haoch1/singbox/main/singbox.sh -o /usr/local/bin/s || wget -q https://raw.githubusercontent.com/haoch1/singbox/main/singbox.sh -O /usr/local/bin/s) && chmod +x /usr/local/bin/s && s
 ```
 
-安装后使用 `s` 打开管理菜单。管理脚本与 sing-box 核心独立安装和更新，核心通过菜单 `[9] 安装/更新核心` 或 `s --update` 安装。系统已有核心时，脚本优先复用检测到的路径
+安装完成后，可通过命令 `s` 启动交互式管理菜单，或使用命令行参数直接执行特定操作。
 
-首次生成的 `config.json` 使用系统 DNS，域名解析策略为 `prefer_ipv4`。双栈域名优先使用 IPv4，仅有 AAAA 记录的域名可通过 IPv6 访问
+## 支持协议与默认规格
 
-## 支持协议
+| 协议类型 | 传输层 | 默认监听端口 | 最低核心版本 | 默认安全与参数规格 | 导出格式 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **VLESS** | TCP | `1080/TCP` | `1.12.0` | Reality + `xtls-rprx-vision`，默认 SNI 为 `www.bing.com` | `vless://` 分享链接 |
+| **Shadowsocks 2022** | TCP / UDP | `8080/TCP、UDP` | `1.12.0` | `2022-blake3-aes-128-gcm`，自动生成 16 字节 Base64 密钥 | `ss://` 分享链接 |
+| **AnyTLS** | TCP | `1080/TCP` | `1.12.0` | 内置 RSA-2048 自签名 TLS 证书（有效期 120 个月，`insecure=1`）与默认填充策略 | `anytls://` 分享链接 |
+| **Snell** | TCP | `1080/TCP` | `1.14.0` | 固定采用 `version: 5` 协议规范，自动生成 64 位十六进制随机 PSK，服务端同时承载 TCP 与 UDP 转发 | `snell://` 分享链接及核心连接参数 |
 
-| 协议 | 默认配置 | 默认端口（文档示例） | 默认节点名称 |
-| --- | --- | --- | --- |
-| Vless | TCP、Reality、Vision | `1080/TCP` | `Vless-端口` |
-| Shadowsocks 2022 | `2022-blake3-aes-128-gcm` | `8080/TCP、UDP` | `SS2022-端口` |
-| AnyTLS | 自签名 TLS、核心默认填充方案 | `1080/TCP` | `AnyTLS-端口` |
-| Hysteria2 | 自签名 TLS、Salamander 混淆 | `8080/UDP` | `Hysteria2-端口` |
-| Snell | v5 入站、自动生成 PSK | `1080/TCP` | `Snell-端口` |
+### Snell v5 客户端配置参考
 
-提供节点添加、查看、分项修改、删除和清空功能。连接地址支持 IPv4、IPv6 和域名，监听端口与节点名称可自定义，端口冲突按 TCP、UDP 分别检查。查看节点显示编号、摘要和分享链接
-
-Vless 默认伪装域名为 `www.bing.com`。UUID、Reality 密钥、Short ID、节点密码和 TLS 证书由脚本生成
-
-Hysteria2、AnyTLS 使用有效期 10 年的独立自签名证书，SNI 取创建时的服务器地址。证书和私钥内嵌于 `config.json`。分享链接包含 `insecure=1`，Hysteria2 另携带 `pinSHA256` 证书指纹，实际校验行为由客户端支持情况及配置决定
-
-Hysteria2、AnyTLS 要求 sing-box 1.12.0 或更新版本，Hysteria2 还要求核心包含 QUIC 支持。新建 Hysteria2 节点自动生成独立的 Salamander 混淆密码
-
-Snell 要求 sing-box 1.14.0 或更新版本，入站和分享链接统一使用 v5 参数，TCP 和 UDP 代理流量均通过 TCP 连接传输。添加节点时设置连接地址、监听端口与节点名称，PSK 自动生成。修改节点提供名称、地址、端口和 PSK 四项设置
-
-脚本生成 `vless://`、`ss://`、`anytls://`、`hysteria2://`、`snell://` 单节点分享链接，支持 IPv6 地址格式化和 URI 参数编码。服务器防火墙、云防火墙及上游 NAT 需要允许相应端口与传输协议
-
-### Snell 客户端配置
-
-Clash/Mihomo 使用 `version: 5` 和 `udp: true`。Clash Verge 2.5.8、2.5.10 的链接解析器尚未支持 `snell://`，可在本地订阅配置中添加以下节点，地址、端口与 PSK 按节点链接填写
+鉴于部分客户端对 `snell://` URI 协议头的解析支持尚不完备，在 Mihomo / Clash 等客户端中可直接参考以下 YAML 结构配置节点参数：
 
 ```yaml
-proxies:
-  - name: Snell
-    type: snell
-    server: server.example.com
-    port: 1080
-    psk: "替换为节点 PSK"
-    version: 5
-    udp: true
+- name: Snell-1080
+  type: snell
+  server: 1.2.3.4
+  port: 1080
+  psk: <64位十六进制PSK>
+  version: 5
+  udp: true
 ```
 
-## Hysteria2 端口跳跃
+## 内核适配与核心特性
 
-新建 Hysteria2 节点默认启用端口跳跃，添加流程提供以下两项设置，回车采用默认值
+### 1. 默认配置规范（适配 sing-box 1.12+ / 1.14+）
 
-| 设置 | 默认值 |
-| --- | --- |
-| 跳跃端口 | `20000-29999/UDP` |
-| 切换间隔 | `30` 秒 |
+脚本初始化生成的默认配置文件 `/usr/local/etc/sing-box/config.json` 严格遵循新版内核 Schema 约束：
 
-端口输入 `0` 关闭跳跃。已有节点通过 `[3] 修改节点` → `[5] 端口跳跃` 调整。默认范围与已有节点或监听端口重叠时，脚本在预设分组中选择另一组可用的 10000 个端口，并校验 UDP 转发规则冲突
+- 显式声明 `local` 类型 DNS 服务器及解析策略 `prefer_ipv4`
+- 显式指定 `route.default_domain_resolver` 为 `local`，消除新版内核下的弃用字段警告
+- 出站保持最小化 `direct` 配置，入站节点均由管理元数据与事务流程统一编排
 
-nftables 按需安装，通过专用 `inet singbox_hy2` 表将跳跃范围重定向至节点主监听端口，同时处理 IPv4、IPv6。脚本自动维护 systemd/OpenRC 启动恢复配置，direct 模式通过管理脚本启动或重启时恢复规则。云防火墙及上游 NAT 需允许实际使用的 UDP 范围
+### 2. 核心安装包选择、校验与更新回滚
 
-分享链接通过 `mport` 携带跳跃范围，Clash Verge 导入后使用客户端默认的 30 秒切换间隔。链接另通过 `hop_interval` 提供自定义间隔，供支持该参数的客户端使用。Mihomo 原生配置对应 `ports` 和 `hop-interval`
+执行核心安装或升级时，脚本从官方 `SagerNet/sing-box` Releases 拉取目标版本（默认最新版本）：
 
-## 管理菜单
+- **智能选包与回退**：依据主机架构与 C 运行库环境（`glibc` / `musl`），优先下载无 CGO 依赖的静态通用包（`sing-box-<version>-linux-<arch>.tar.gz`）；若该构建缺失或校验异常，则自动回退尝试对应 `libc` 变体安装包
+- **完整性校验与原子替换**：兼容大小写 SHA-256 摘要校验；下载解压后通过同目录临时文件配合 `mv -f` 原子替换 `/usr/local/bin/sing-box`
+- **配置兼容性检查与服务热恢复**：核心文件替换完成后立即对现有 `config.json` 执行 `sing-box check` 校验；若更新前服务处于运行状态，将自动执行服务重启以应用新核心。校验或重启失败时自动回滚至原版本二进制文件，保障现网服务连续性
 
-| 编号 | 操作 |
-| --- | --- |
-| 1 | 添加节点 |
-| 2 | 查看节点 |
-| 3 | 修改节点 |
-| 4 | 删除节点 |
-| 5 | 清空节点 |
-| 6 | 启动 sing-box |
-| 7 | 停止 sing-box |
-| 8 | 重启 sing-box |
-| 9 | 安装/更新核心 |
-| 10 | 更新管理脚本 |
-| 11 | 一键卸载 |
-| 0 | 退出脚本 |
+### 3. 事务化变更与系统集成
 
-服务管理支持 systemd、OpenRC 和 direct 模式。systemd/OpenRC 下，启动和重启会启用开机自启，停止会关闭自启。配置变更经过校验与事务备份，应用失败时尝试恢复原配置和服务状态
+- **并发保护**：全部写操作与服务控制操作受 `/run/lock/singbox-manager.lock` 文件锁串行化保护，防止并发修改损坏状态文件
+- **端口冲突检查**：在创建节点或修改端口前，同时核查当前内核活动监听套接字（`ss`）及 `config.json` / `nodes.json` 中的历史入站记录，按传输层（TCP / UDP）精确判重
+- **事务原子性**：节点增删改及清空操作均先生成候选配置与元数据并执行核心校验，随后备份原状态并写入目标文件、刷新服务单元、触发热加载或重启；任一环节失败立即触发完整回滚
+- **系统服务单元**：在 `systemd` 环境下配置 `After=network.target nss-lookup.target network-online.target` 与 `Restart=on-failure`（间隔 3 秒，`LimitNOFILE=1048576`）；在 OpenRC 环境下使用 `supervise-daemon` 托管并记录日志至 `/var/log/sing-box.log`
 
-sing-box 与 Realm 管理脚本采用相同的菜单编号与交互约定：
+## 交互式菜单与命令行接口
 
-- 添加、修改、服务控制和核心更新完成后显示结果，按回车返回菜单。节点修改保存后按回车返回修改菜单，可继续修改其他项
-- 单项删除选择序号后立即执行，输入提示注明“选中即删除”；仅清空全部和卸载保留一次 `[y/N]` 确认，回车或 `n` 取消，输入错误时重新提示
-- 输入 `q` / `Q` 取消当前操作并返回主菜单，在主菜单输入 `q` / `Q` 退出；序号选择时输入 `0` 或直接回车返回
-- 操作结果和分享链接停留显示，按回车返回，回到主菜单时清屏。修改节点后按回车清屏重绘主菜单和当前节点子菜单。选择返回或取消直接回到上级菜单。更新管理脚本成功后按回车加载新版并清屏
+### 交互菜单功能索引
 
-## 默认路径
+| 序号 | 功能说明 | 序号 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| `[1]` | 添加节点（Vless / Shadowsocks 2022 / AnyTLS / Snell） | `[7]` | 停止 `sing-box` 服务 |
+| `[2]` | 查看全部节点配置与连接凭据 / 分享链接 | `[8]` | 重启 `sing-box` 服务 |
+| `[3]` | 修改现有节点名称、连接地址、监听端口或安全凭据 | `[9]` | 安装或升级 `sing-box` 核心 |
+| `[4]` | 删除指定节点 | `[10]` | 更新管理脚本自身 |
+| `[5]` | 清空全部节点并停止服务 | `[11]` | 执行完全卸载清理 |
+| `[6]` | 启动 `sing-box` 服务 | `[0]` | 退出脚本 |
 
-| 路径 | 用途 |
-| --- | --- |
-| `/usr/local/bin/s` | 管理脚本 |
-| `/usr/local/bin/sing-box` | 托管核心 |
-| `/usr/local/etc/sing-box/config.json` | 核心配置及 TLS 证书、私钥 |
-| `/usr/local/etc/sing-box/nodes.json` | 节点元数据 |
-| `/usr/local/etc/sing-box/hy2-hopping.nft` | Hy2 端口跳跃规则 |
-| `/etc/systemd/system/sing-box.service` | systemd 核心服务 |
-| `/etc/init.d/sing-box` | OpenRC 核心服务 |
-| `/var/log/sing-box.log` | OpenRC/direct 核心日志 |
+### 命令行参数
 
-systemd 下，启用端口跳跃后还会生成 `/etc/systemd/system/sing-box.service.d/50-singbox-hy2.conf`。OpenRC 的规则恢复钩子写入托管的服务脚本
+| 命令 | 说明 |
+| :--- | :--- |
+| `s` | 进入交互式管理界面 |
+| `s --update` | 安装或更新 `sing-box` 核心至最新稳定版 |
+| `s --update-script` | 更新管理脚本自身 |
+| `s --version` / `s -v` | 输出当前脚本版本信息 |
+| `s --help` / `s -h` | 输出命令行帮助信息 |
+| `s --uninstall` | 执行完全卸载并清理相关文件 |
 
-## 命令行
+## 托管文件清单与卸载策略
 
-```sh
-s                 # 打开管理菜单
-s --update        # 安装或更新核心
-s --update-script # 更新管理脚本
-s --version       # 显示管理脚本版本
-s --help          # 显示命令行帮助
-s --uninstall     # 卸载托管服务、节点和管理脚本
-```
+脚本运行期间涉及以下系统路径：
 
-## 维护与清理
+| 文件路径 | 用途说明 |
+| :--- | :--- |
+| `/usr/local/bin/s` | 本管理脚本主程序 |
+| `/usr/local/bin/sing-box` | `sing-box` 可执行核心文件 |
+| `/usr/local/etc/sing-box/config.json` | `sing-box` 运行时入站、出站、路由与 DNS 配置文件 |
+| `/usr/local/etc/sing-box/nodes.json` | 脚本维护的节点元数据文件 |
+| `/etc/systemd/system/sing-box.service` | `systemd` 服务单元定义文件 |
+| `/etc/init.d/sing-box` | `OpenRC` 服务初始化脚本 |
+| `/var/log/sing-box.log` | 核心进程输出日志（OpenRC 及容器独立运行模式） |
 
-- 管理脚本启动、服务启动或重启时检查文件日志，超过 10 MB 时执行轮转，活动日志保留最近 5 MB，最多保留 3 份归档。systemd 日志由系统 journald 管理
-- 管理脚本启动时清理超过 24 小时的已知下载和配置临时文件。失败事务的 `.recovery.*` 恢复备份保留
-- 删除节点时清理入站配置、元数据、内嵌证书、私钥及关联跳跃规则。最后一组跳跃规则删除后，清理对应规则文件和启动恢复配置。共享日志、历史恢复备份和手动备份按各自策略保留
-- 执行一键卸载时，脚本验证服务归属，停止托管服务并关闭自启，清理默认托管核心、配置、内嵌证书、已知备份、服务文件、跳跃规则、独立日志、锁、临时文件和管理命令。外部路径核心、系统共享依赖及未识别文件采用保留策略
-
-配置文件损坏时，可通过 `s --uninstall` 执行卸载。云防火墙规则由对应云平台维护
+执行卸载流程（菜单 `[11]` 或 `s --uninstall`）并通过二次确认后，脚本将依次停止并禁用服务、清理服务单元或进程文件、删除 `/usr/local/etc/sing-box` 配置目录、删除 `/usr/local/bin/sing-box` 核心文件，并移除 `/usr/local/bin/s` 自身，确保无托管文件残留。
